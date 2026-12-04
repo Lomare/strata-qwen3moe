@@ -1,0 +1,731 @@
+diff --git a/engine/include/strata/artifact/gguf_reader.hpp b/engine/include/strata/artifact/gguf_reader.hpp
+index d1920b8..734f4ca 100644
+--- a/engine/include/strata/artifact/gguf_reader.hpp
++++ b/engine/include/strata/artifact/gguf_reader.hpp
+@@ -776,6 +776,27 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
+     return {};
+ }
+ 
++/// Require the metadata keys used to construct the qwen3moe geometry (Qwen3-30B-A3B class: a plain pre-norm
++/// all-attention transformer whose MoE has no shared expert).  The shape checks themselves live in
++/// core::geometry_from_gguf; this only refuses a file whose keys are missing or non-numeric before that reads them.
++inline std::string check_architecture_qwen3moe(const GgufFile& g) {
++    static const char* const scalar_keys[] = {
++        "qwen3moe.block_count", "qwen3moe.embedding_length", "qwen3moe.attention.head_count",
++        "qwen3moe.attention.head_count_kv", "qwen3moe.attention.key_length",
++        "qwen3moe.expert_count", "qwen3moe.expert_used_count", "qwen3moe.expert_feed_forward_length",
++    };
++    for (const char* k : scalar_keys) {
++        const MetaValue* v = g.get(k);
++        if (!v) return std::string("missing ") + k;
++        if (!v->is_num()) return std::string(k) + " is not a number";
++    }
++    if ((int64_t) g.get("qwen3moe.block_count")->u <= 0) return "qwen3moe.block_count must be positive";
++    if ((int64_t) g.get("qwen3moe.expert_count")->u <= 0) return "qwen3moe.expert_count must be positive";
++    if ((int64_t) g.get("qwen3moe.expert_used_count")->u > (int64_t) g.get("qwen3moe.expert_count")->u)
++        return "qwen3moe.expert_used_count exceeds qwen3moe.expert_count";
++    return {};
++}
++
+ /// Require the metadata keys used to construct the hy4-flash geometry.
+ inline std::string check_architecture_hy4_flash(const GgufFile& g) {
+     static const char* const nums[] = {
+@@ -1030,6 +1051,7 @@ inline std::string check_architecture(const GgufFile& f) {
+     if (!arch) return "missing general.architecture";
+     const ModelFamily family = model_family_from_arch(arch->s);
+     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
++    if (family == ModelFamily::Qwen3Moe) return check_architecture_qwen3moe(f);
+     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+     core::ModelGeometry g;   // anything else is refused by name by read_geometry
+     std::string err = read_geometry(f, g);
+diff --git a/engine/include/strata/artifact/model_family.hpp b/engine/include/strata/artifact/model_family.hpp
+index ca77633..c13e24f 100644
+--- a/engine/include/strata/artifact/model_family.hpp
++++ b/engine/include/strata/artifact/model_family.hpp
+@@ -18,11 +18,13 @@ enum class ModelFamily {
+     Qwen35Moe,   ///< Qwen3.6-35B-A3B (Unsloth's MTP GGUFs): plain pre-norm residual, dense attention, nextn MTP block
+     Hy4Flash,     ///< Tencent Hy4-Flash 220B-A12B (LatentMoE + Hybrid MLA/IndexPool + 4-Module Engram + 5L DFly2)
+     Inkling2Loop, ///< Thinking Machines Inkling 2 Mini 26.4B-A3.4B/5.4B (24->48 Looped MoE + SITU + AttnRes + ShortConv + DSpark)
++    Qwen3Moe,     ///< Qwen3-30B-A3B class: plain pre-norm transformer, all-attention, routed MoE with no shared expert
+ };
+ 
+ inline ModelFamily model_family_from_arch(const std::string& arch) {
+     if (arch == "qwen4exp") return ModelFamily::Qwen4Exp;
+     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
++    if (arch == "qwen3moe") return ModelFamily::Qwen3Moe;
+     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
+     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
+     return ModelFamily::Unknown;
+@@ -39,6 +41,8 @@ inline const char* model_family_arch(ModelFamily f) {
+         return "hy_v4_flash";
+     case ModelFamily::Inkling2Loop:
+         return "inkling2_loop";
++    case ModelFamily::Qwen3Moe:
++        return "qwen3moe";
+     default:
+         return "";
+     }
+@@ -55,6 +59,8 @@ inline const char* model_family_title(ModelFamily f) {
+         return "Tencent Hy4-Flash";
+     case ModelFamily::Inkling2Loop:
+         return "Thinking Machines Inkling 2 Mini";
++    case ModelFamily::Qwen3Moe:
++        return "Qwen3-30B-A3B";
+     default:
+         return "an unknown model";
+     }
+diff --git a/engine/include/strata/core/family_layout.hpp b/engine/include/strata/core/family_layout.hpp
+index 64ba91e..df832d0 100644
+--- a/engine/include/strata/core/family_layout.hpp
++++ b/engine/include/strata/core/family_layout.hpp
+@@ -60,7 +60,16 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
+     num("ssm.inner_size", g.ssm_value_dim);
+     num("full_attention_interval", g.qsa_interval);
+     g.head_dim = key_length;
+-    if (family == strata::ModelFamily::Qwen35Moe) {
++    if (family == strata::ModelFamily::Qwen3Moe) {
++        // a plain pre-norm transformer: every layer is full attention, no GDN/QSA pattern, no shared expert, no MTP,
++        // no hyper-connections, no sparse indexer.  The ssm.* keys are absent; their defaults never enter a forward
++        // (no layer is a Gdn layer), and they satisfy the shared shape checks below.
++        g.qsa_interval = 1;
++        g.n_ff_shexp = 0;
++        g.n_mtp_layers = 0;
++        g.hc = g.hc_lr = 0;
++        g.idx_q_heads = g.idx_key_dim = 0;
++    } else if (family == strata::ModelFamily::Qwen35Moe) {
+         num("nextn_predict_layers", g.n_mtp_layers);
+         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
+         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
+@@ -91,7 +100,8 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
+     };
+     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
+         top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
+-        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
++        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 ||
++        (family != strata::ModelFamily::Qwen3Moe && g.qsa_interval < 2))
+         return bad("a geometry key is zero or out of range");
+     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
+     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
+@@ -164,12 +174,15 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
+     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
+     std::vector<TensorWant> t;
+     auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
++    const bool q3m = g.family == strata::ModelFamily::Qwen3Moe;
+     // MoE, every layer (the MTP block's too)
+     add("ffn_gate_inp.weight", {N, NE});
+-    add("ffn_gate_inp_shexp.weight", {N});
+-    add("ffn_gate_shexp.weight", {N, FS});
+-    add("ffn_up_shexp.weight", {N, FS});
+-    add("ffn_down_shexp.weight", {FS, N});
++    if (!q3m) {   // qwen3moe (Qwen3-30B-A3B class) ships no shared expert at all
++        add("ffn_gate_inp_shexp.weight", {N});
++        add("ffn_gate_shexp.weight", {N, FS});
++        add("ffn_up_shexp.weight", {N, FS});
++        add("ffn_down_shexp.weight", {FS, N});
++    }
+     add("ffn_gate_exps.weight", {N, FF, NE});
+     add("ffn_up_exps.weight", {N, FF, NE});
+     add("ffn_down_exps.weight", {FF, N, NE});
+@@ -185,9 +198,10 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
+         add("hc_ffn_inject.weight", {H, g.hc});
+         add("hc_ffn_norm.weight", {H});
+     } else {
+-        // plain pre-norm residual (qwen35moe): x += mixer(rms(x)); x += moe(rms(x))
++        // plain pre-norm residual (qwen35moe): x += mixer(rms(x)); x += moe(rms(x)).  qwen3moe names its second norm
++        // `ffn_norm` (it carries no post-attention norm beyond it).
+         add("attn_norm.weight", {N});
+-        add("post_attention_norm.weight", {N});
++        add(q3m ? "ffn_norm.weight" : "post_attention_norm.weight", {N});
+     }
+     if (kind == LayerKind::Gdn) {
+         add("attn_qkv.weight", {N, g.ssm_conv_channels});
+@@ -200,8 +214,9 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
+         add("ssm_dt.bias", {g.ssm_v_heads});
+         add("ssm_norm.weight", {g.ssm_state_size});
+     } else {
+-        // attention (query + output gate in attn_q), also the MTP block's
+-        add("attn_q.weight", {N, 2 * g.n_head * g.head_dim});
++        // attention, also the MTP block's.  qwen35moe packs the output gate into attn_q ({N, 2*H*HD}); qwen3moe
++        // carries the plain query projection ({N, H*HD}) and has no gate to apply.
++        add("attn_q.weight", {N, (q3m ? 1 : 2) * g.n_head * g.head_dim});
+         add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+         add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+         add("attn_output.weight", {g.n_head * g.head_dim, N});
+diff --git a/engine/src/kernels/cuda/native_router.cu b/engine/src/kernels/cuda/native_router.cu
+index 6611bce..5d2fd1b 100644
+--- a/engine/src/kernels/cuda/native_router.cu
++++ b/engine/src/kernels/cuda/native_router.cu
+@@ -233,7 +233,9 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
++bool native_router_topk_supported(int n_expert, int k) {
++    return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8) || (n_expert == 128 && k == 8);
++}
+ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
+     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
+         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
+@@ -244,8 +246,13 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
+         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+         !valid(weights, (size_t) n_tok * k * 4))
+         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
+-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+-        logits, ids, weights, n_tok);
++    // qwen3moe (Qwen3-30B-A3B class): 128 experts, the same softmax / top-k / renorm bits, four logits per lane
++    if (n_expert == 128)
++        route_topk<128, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
++    else
++        route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
++            logits, ids, weights, n_tok);
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index ac52083..bdf334d 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -220,12 +220,13 @@ __global__ void k_moe_out(float* x, const float* parts, const int32_t* prow, con
+         pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
+     __syncthreads();
+     const float* wr = wts + (size_t) t * K_;
+-    const float gs = sigm(sgate[(size_t) t * sg_stride]);
++    // a family without a shared expert (qwen3moe) passes shared = sgate = nullptr: no gate, no term
++    const float gs = shared ? sigm(sgate[(size_t) t * sg_stride]) : 0.f;
+     float s = 0.f;
+     for (int i = threadIdx.x; i < n; i += blockDim.x) {
+         float acc = wr[0] * pk[0][i];
+         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);
+-        acc += gs * shared[(size_t) t * n + i];
++        if (shared) acc += gs * shared[(size_t) t * n + i];
+         const float v = xr[i] + acc;
+         xr[i] = v;
+         s += v * v;
+@@ -329,7 +330,9 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
+         vc = rs.vc[rs.slot[t]];
+     }
+     const bool isq = head < H;
+-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
++    // a qwen3moe file has no output gate (gate == nullptr): attn_q's rows are HD, not 2*HD
++    const int qrow = gate ? 2 * HD : HD;
++    const float* src = isq ? qg + ((size_t) t * H + head) * qrow : kx + ((size_t) t * HKV + head - H) * HD;
+     const int i = threadIdx.x;
+     const float v0 = i < HD ? src[i] : 0.f;
+     const float s = block_sum(v0 * v0, sh);
+@@ -349,7 +352,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
+     }
+     if (isq) {
+         q[((size_t) t * H + head) * HD + i] = v;
+-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
++        if (gate) gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * qrow + HD + i];
+     } else {
+         const int kh = head - H;
+         kc[((size_t) kh * ctx + pos) * HD + i] = v;
+@@ -373,7 +376,9 @@ __global__ void k_attn_prep_h(const float* qg, const float* kx, const float* vx,
+         vc = (__half*) rs.vc[rs.slot[t]];
+     }
+     const bool isq = head < H;
+-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
++    // a qwen3moe file has no output gate (gate == nullptr): attn_q's rows are HD, not 2*HD
++    const int qrow = gate ? 2 * HD : HD;
++    const float* src = isq ? qg + ((size_t) t * H + head) * qrow : kx + ((size_t) t * HKV + head - H) * HD;
+     const int i = threadIdx.x;
+     const float v0 = i < HD ? src[i] : 0.f;
+     const float s = block_sum(v0 * v0, sh);
+@@ -393,7 +398,7 @@ __global__ void k_attn_prep_h(const float* qg, const float* kx, const float* vx,
+     }
+     if (isq) {
+         q[((size_t) t * H + head) * HD + i] = v;
+-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
++        if (gate) gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * qrow + HD + i];
+     } else {
+         const int kh = head - H;
+         const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
+@@ -420,7 +425,9 @@ __global__ void k_attn_prep_q8(const float* qg, const float* kx, const float* vx
+         vsc = rs.vsc[rs.slot[t]];
+     }
+     const bool isq = head < H;
+-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
++    // a qwen3moe file has no output gate (gate == nullptr): attn_q's rows are HD, not 2*HD
++    const int qrow = gate ? 2 * HD : HD;
++    const float* src = isq ? qg + ((size_t) t * H + head) * qrow : kx + ((size_t) t * HKV + head - H) * HD;
+     const int i = threadIdx.x;
+     const float v0 = i < HD ? src[i] : 0.f;
+     const float s = block_sum(v0 * v0, sh);
+@@ -440,7 +447,7 @@ __global__ void k_attn_prep_q8(const float* qg, const float* kx, const float* vx
+     }
+     if (isq) {
+         q[((size_t) t * H + head) * HD + i] = v;
+-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
++        if (gate) gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * qrow + HD + i];
+     } else {
+         const int kh = head - H;
+         const size_t idx = ((size_t) kh * ctx + pos) * HD + i;
+@@ -477,7 +484,9 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
+         vsc = (__half*) rs.vsc[rs.slot[t]];
+     }
+     const bool isq = head < H;
+-    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
++    // a qwen3moe file has no output gate (gate == nullptr): attn_q's rows are HD, not 2*HD
++    const int qrow = gate ? 2 * HD : HD;
++    const float* src = isq ? qg + ((size_t) t * H + head) * qrow : kx + ((size_t) t * HKV + head - H) * HD;
+     const int i = threadIdx.x;
+     const float v0 = i < HD ? src[i] : 0.f;
+     const float s = block_sum(v0 * v0, sh);
+@@ -497,7 +506,7 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
+     }
+     if (isq) {
+         q[((size_t) t * H + head) * HD + i] = v;
+-        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
++        if (gate) gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * qrow + HD + i];
+     } else {
+         const int kh = head - H, lane = i & 31;
+         kb[i] = v;
+@@ -528,10 +537,12 @@ __global__ void k_attn_prep_q4(const float* qg, const float* kx, const float* vx
+ 
+ /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
+ /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
+-/// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
++/// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256.  HD is the head width (256 for the
++/// qwen35 family, 128 for qwen3moe): with HD < 256 the extra threads still do their cell's score and softmax, they
++/// just take no part in the query load and the V accumulation.
++template <int HD>
+ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, const int32_t* pos0, int t0, int H,
+                             int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+-    constexpr int HD = 256;
+     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
+     const int c = blockIdx.x, row = blockIdx.y;
+     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+@@ -543,7 +554,7 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
+     const int p0 = c * kChunkCells;
+     if (p0 >= npos) return;
+     const int j = threadIdx.x;
+-    qs[j] = q[((size_t) t * H + h) * HD + j];
++    if (j < HD) qs[j] = q[((size_t) t * H + h) * HD + j];   // HD < 256: the extra threads load nothing
+     __syncthreads();
+     const int p = p0 + j;
+     float s = -INFINITY;
+@@ -559,10 +570,12 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
+     const float l = block_sum(e, sh);
+     const int n = min(kChunkCells, npos - p0);
+     float acc = 0.f;
++    if (j < HD) {   // HD < 256: threads past the head width take no output dim (and read no V past the row's end)
+     const float* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+     for (int k = 0; k < n; ++k) acc += sc[k] * vp[(size_t) k * HD];
++    }
+     const size_t o = (size_t) row * n_chunk + c;
+-    pacc[o * HD + j] = acc;
++    if (j < HD) pacc[o * HD + j] = acc;   // HD < 256: the extra threads' cells fed the softmax, not an output dim
+     if (j == 0) {
+         pm[o] = m;
+         pl[o] = l;
+@@ -570,9 +583,9 @@ __global__ void k_attn_part(const float* q, const float* kc, const float* vc, co
+ }
+ /// k_attn_part with the cache in FP16 (--kv fp16): the reader has to match the store, so the half cells are used where
+ /// they lie (no copy back to fp32).
++template <int HD>
+ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc, const int32_t* pos0, int t0, int H,
+                               int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm, float* pl, RowSel rs) {
+-    constexpr int HD = 256;
+     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
+     const int c = blockIdx.x, row = blockIdx.y;
+     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+@@ -584,7 +597,7 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
+     const int p0 = c * kChunkCells;
+     if (p0 >= npos) return;
+     const int j = threadIdx.x;
+-    qs[j] = q[((size_t) t * H + h) * HD + j];
++    if (j < HD) qs[j] = q[((size_t) t * H + h) * HD + j];   // HD < 256: the extra threads load nothing
+     __syncthreads();
+     const int p = p0 + j;
+     float s = -INFINITY;
+@@ -600,10 +613,12 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
+     const float l = block_sum(e, sh);
+     const int n = min(kChunkCells, npos - p0);
+     float acc = 0.f;
++    if (j < HD) {   // HD < 256: threads past the head width take no output dim (and read no V past the row's end)
+     const __half* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+     for (int k = 0; k < n; ++k) acc += sc[k] * __half2float(vp[(size_t) k * HD]);
++    }
+     const size_t o = (size_t) row * n_chunk + c;
+-    pacc[o * HD + j] = acc;
++    if (j < HD) pacc[o * HD + j] = acc;   // HD < 256: the extra threads' cells fed the softmax, not an output dim
+     if (j == 0) {
+         pm[o] = m;
+         pl[o] = l;
+@@ -612,10 +627,10 @@ __global__ void k_attn_part16(const float* q, const __half* kc, const __half* vc
+ 
+ /// k_attn_part with the cache in INT8 (--kv int8): the row's scale comes out of the dot product (K) or out of the
+ /// weight (V), so the arithmetic stays float where it matters.
++template <int HD>
+ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc, const float* ksc, const float* vsc,
+                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                              float* pacc, float* pm, float* pl, RowSel rs) {
+-    constexpr int HD = 256;
+     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads];
+     const int c = blockIdx.x, row = blockIdx.y;
+     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+@@ -629,7 +644,7 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
+     const int p0 = c * kChunkCells;
+     if (p0 >= npos) return;
+     const int j = threadIdx.x;
+-    qs[j] = q[((size_t) t * H + h) * HD + j];
++    if (j < HD) qs[j] = q[((size_t) t * H + h) * HD + j];   // HD < 256: the extra threads load nothing
+     __syncthreads();
+     const int p = p0 + j;
+     float s = -INFINITY;
+@@ -645,22 +660,25 @@ __global__ void k_attn_part8(const float* q, const int8_t* kc, const int8_t* vc,
+     const float l = block_sum(e, sh);
+     const int n = min(kChunkCells, npos - p0);
+     float acc = 0.f;
++    if (j < HD) {   // HD < 256: threads past the head width take no output dim (and read no V past the row's end)
+     const int8_t* vp = vc + ((size_t) kvh * ctx + p0) * HD + j;
+     const float* vs = vsc + (size_t) kvh * ctx + p0;
+     for (int k = 0; k < n; ++k) acc += sc[k] * vs[k] * (float) vp[(size_t) k * HD];
++    }
+     const size_t o = (size_t) row * n_chunk + c;
+-    pacc[o * HD + j] = acc;
++    if (j < HD) pacc[o * HD + j] = acc;   // HD < 256: the extra threads' cells fed the softmax, not an output dim
+     if (j == 0) {
+         pm[o] = m;
+         pl[o] = l;
+     }
+ }
+ 
+-/// k_attn_part with the cache in 4 bits (--kv fp4, q4_0 style): one fp16 scale per 32-value block.
++/// k_attn_part with the cache in 4 bits (--kv fp4, q4_0 style): one fp16 scale per 32-value block.  The Hadamard
++/// rotation is 256-wide, so this reader exists for HD = 256 files only.
++template <int HD>
+ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc, const __half* ksc, const __half* vsc,
+                              const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk,
+                              float* pacc, float* pm, float* pl, RowSel rs) {
+-    constexpr int HD = 256;
+     __shared__ float qs[HD], sc[kChunkCells], sh[kThreads], ob[HD];
+     const int c = blockIdx.x, row = blockIdx.y;
+     const int t = t0 + row / H, h = row % H, kvh = h / (H / HKV);
+@@ -674,7 +692,7 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
+     const int p0 = c * kChunkCells;
+     if (p0 >= npos) return;
+     const int j = threadIdx.x;
+-    qs[j] = q[((size_t) t * H + h) * HD + j];
++    if (j < HD) qs[j] = q[((size_t) t * H + h) * HD + j];   // HD < 256: the extra threads load nothing
+     __syncthreads();
+     fwht256_row(qs);   // the query into the Hadamard basis too: <Hq, Hk> = <q, k>, so the scores are unchanged
+     const int p = p0 + j;
+@@ -721,10 +739,10 @@ __global__ void k_attn_part4(const float* q, const int8_t* kc, const int8_t* vc,
+     }
+ }
+ 
+-/// The chunks merged, times sigmoid(gate): grid (n_rows), block HD.
++/// The chunks merged, times sigmoid(gate) (no gate, times 1, when `gate` is null: qwen3moe).  grid (n_rows), block HD.
++template <int HD>
+ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl, const float* gate,
+                              const int32_t* pos0, int t0, int H, int n_chunk, float* out, RowSel rs) {
+-    constexpr int HD = 256;
+     const int row = blockIdx.x, t = t0 + row / H, h = row % H, d = threadIdx.x;
+     const int npos = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+     const int nc = (npos + kChunkCells - 1) / kChunkCells;
+@@ -738,7 +756,7 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
+         den += w * pl[o];
+     }
+     const size_t gi = ((size_t) t * H + h) * HD + d;
+-    out[gi] = num / den * sigm(gate[gi]);
++    out[gi] = num / den * (gate ? sigm(gate[gi]) : 1.f);   // no output gate (qwen3moe): times exactly 1
+ }
+ 
+ /// The routed entries (T tokens x K picks, entry e = t * K + k) grouped per expert, on the device: one group per
+@@ -1389,20 +1407,24 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
+     const strata::GgufModel& gm = *m.file;
+     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
+-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
+-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
++    const bool q3m = m.g.family == strata::ModelFamily::Qwen3Moe;
++    if (m.g.family != strata::ModelFamily::Qwen35Moe && !q3m) {
++        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3-30B-A3B (qwen3moe) files";
+         return false;
+     }
+     size_t checked = 0;
+     if (!strata::core::check_gguf_layout(gm, m.g, err, &checked)) return false;
+     const auto& g = m.g;
+-    if (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15) {
+-        err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
++    if (q3m ? (g.head_dim != 128 || g.n_expert > 512 || m.top_k > 15)
++            : (g.head_dim != 256 || g.ssm_state_size != 128 || g.ssm_d_conv != 4 || g.n_expert > 512 || m.top_k > 15)) {
++        err = q3m ? "a geometry this driver's kernels do not take (head 128, <= 512 experts, top-k <= 15)"
++                  : "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
+         return false;
+     }
+-    const std::string p = "qwen35moe.";
++    const std::string p = q3m ? "qwen3moe." : "qwen35moe.";
+     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
+     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
++    if (q3m) m.n_rot = (int) g.head_dim;   // qwen3moe ropes every head dim (the key is usually absent from its files)
+     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+     uint64_t bytes = 0;
+     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
+@@ -1461,7 +1483,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
+         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
+         y.attn_norm = f32(L(l, "attn_norm.weight"));
+-        y.post_norm = f32(L(l, "post_attention_norm.weight"));
++        y.post_norm = f32(L(l, q3m ? "ffn_norm.weight" : "post_attention_norm.weight"));   // qwen3moe's name for it
+         if (!y.attn) {
+             y.qkv = mat(L(l, "attn_qkv.weight"));
+             y.zg = mat(L(l, "attn_gate.weight"));
+@@ -1481,6 +1503,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+             y.k_norm = f32(L(l, "attn_k_norm.weight"));
+         }
+         y.router = f32(L(l, "ffn_gate_inp.weight"));
++        if (!q3m) {   // qwen3moe ships no shared expert: the Mat / pointer fields stay null and the ext router is not built
+         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
+         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
+         y.sh_down = mat(L(l, "ffn_down_shexp.weight"));
+@@ -1490,6 +1513,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+         CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
+                       cudaMemcpyDeviceToDevice));
+         bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
++        }
+         // the routed experts: [gate | up | down] per expert, the native expert layout
+         size_t sg = 0, su = 0, sd = 0;
+         const strata::TensorInfo* tg = find(L(l, "ffn_gate_exps.weight"), sg);
+@@ -2715,6 +2739,17 @@ struct Engine {
+         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+         const int C = (int) g.ssm_conv_channels;
+         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
++        const bool q3m = g.family == strata::ModelFamily::Qwen3Moe;
++        // STRATA_Q36_DBG_STAGE=1: sync and name every stage, so a kernel fault prints its own stage last
++        static const bool dbg_stg = std::getenv("STRATA_Q36_DBG_STAGE") != nullptr;
++        auto STG = [&](const char* nm) {
++            cudaStreamCaptureStatus cs;
++            if (dbg_stg && cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs == cudaStreamCaptureStatusNone) {
++                CK(cudaStreamSynchronize(st));
++                std::fprintf(stderr, "[stg] %s L%zu T%d\n", nm, li, T);
++                std::fflush(stderr);
++            }
++        };
+         if (!L.attn) {
+             float* qkv_b = verify ? v_qkv[li] : qkv;
+             float* hc_b = verify ? v_hc[li] : hc;
+@@ -2758,6 +2793,9 @@ struct Engine {
+             mm(L.ssm_out, gdn_y, y, T);
+         } else {
+             prep_in(T);
++            // qwen3moe files carry no attention output gate: with a null gate buffer the prep kernels read plain
++            // HD-wide attn_q rows, and both attention readers multiply their output by exactly 1
++            float* const gbuf = q3m ? nullptr : gate;
+             apply(L.wq, xq, qg, T);
+             apply(L.wk, xq, kx, T);
+             apply(L.wv, xq, vx, T);
+@@ -2772,32 +2810,34 @@ struct Engine {
+                 rs.vsc = d_vsc_tab ? d_vsc_tab + li * n_sess : nullptr;
+             }
+             // --kv picks the store's width; fp32 is the kernel that was always here
++            STG("attn-prep");
+             if (kv_mode == KV_FP32)
+-                k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
++                k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gbuf,
+                                                                    rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li],
+                                                                    H, HKV, HD, m->n_rot, dpos, ctx, m->rope_base, m->eps,
+                                                                    d_delta, mtab_now, rs);
+             else if (kv_mode == KV_FP16)
+-                k_attn_prep_h<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
++                k_attn_prep_h<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gbuf,
+                                                                      rows_mode ? nullptr : (__half*) kc[li],
+                                                                      rows_mode ? nullptr : (__half*) vc[li], H, HKV, HD,
+                                                                      m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                      mtab_now, rs);
+             else if (kv_mode == KV_INT8)
+-                k_attn_prep_q8<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
++                k_attn_prep_q8<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gbuf,
+                                                                       rows_mode ? nullptr : (int8_t*) kc[li],
+                                                                       rows_mode ? nullptr : (int8_t*) vc[li],
+                                                                       rows_mode ? nullptr : ksc[li],
+                                                                       rows_mode ? nullptr : vsc[li], H, HKV, HD, m->n_rot,
+                                                                       dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs);
+             else
+-                k_attn_prep_q4<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate,
++                k_attn_prep_q4<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gbuf,
+                                                                       rows_mode ? nullptr : (int8_t*) kc[li],
+                                                                       rows_mode ? nullptr : (int8_t*) vc[li],
+                                                                       rows_mode ? nullptr : (__half*) ksc[li],
+                                                                       rows_mode ? nullptr : (__half*) vsc[li], H, HKV, HD,
+                                                                       m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta,
+                                                                       mtab_now, rs);
++            STG("attn");
+             if (T > kGemmT) {
+                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
+                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
+@@ -2854,7 +2894,7 @@ struct Engine {
+                         }
+                     }
+                 }
+-                k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
++                if (gbuf) k_gate_mul<<<grid1((int64_t) T * H * HD), kThreads, 0, st>>>(att, gate, (int64_t) T * H * HD);
+             } else {
+                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
+                 // context, past-the-end chunks return at once)
+@@ -2863,32 +2903,45 @@ struct Engine {
+                     const int nt = std::min(rows_per, T - t0);
+                     const int nc = graph_mode ? n_chunk
+                                               : (int) std::min<int64_t>(n_chunk, (p0 + t0 + nt + kChunkCells - 1) / kChunkCells);
+-                    // --kv picks the reader that matches the store (fp32 is the original kernel)
++                    // --kv picks the reader that matches the store (fp32 is the original kernel).  The head width is the
++                    // template parameter: 256 for the qwen35 family's files, 128 for qwen3moe's (the fp4 reader's
++                    // 256-point Hadamard exists at 256 only; the loader refuses it elsewhere).
++#define Q36_PART(K, ...)                                                  \
++    do {                                                                  \
++        if (HD == 256)                                                    \
++            K<256><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(__VA_ARGS__);\
++        else                                                              \
++            K<128><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(__VA_ARGS__);\
++    } while (0)
+                     if (kv_mode == KV_FP32)
+-                        k_attn_part<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : kc[li],
+-                                                                             rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
+-                                                                             ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
++                        Q36_PART(k_attn_part, q, rows_mode ? nullptr : kc[li],
++                                 rows_mode ? nullptr : vc[li], dpos, t0, H, HKV,
++                                 ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                     else if (kv_mode == KV_FP16)
+-                        k_attn_part16<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const __half*) kc[li],
+-                                                                                rows_mode ? nullptr : (const __half*) vc[li],
+-                                                                                dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
+-                                                                                n_chunk, pacc, pm, pl, rs);
++                        Q36_PART(k_attn_part16, q, rows_mode ? nullptr : (const __half*) kc[li],
++                                 rows_mode ? nullptr : (const __half*) vc[li],
++                                 dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                     else if (kv_mode == KV_INT8)
+-                        k_attn_part8<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
+-                                                                               rows_mode ? nullptr : (const int8_t*) vc[li],
+-                                                                               rows_mode ? nullptr : ksc[li],
+-                                                                               rows_mode ? nullptr : vsc[li], dpos, t0, H, HKV,
+-                                                                               ctx, 1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
++                        Q36_PART(k_attn_part8, q, rows_mode ? nullptr : (const int8_t*) kc[li],
++                                 rows_mode ? nullptr : (const int8_t*) vc[li],
++                                 rows_mode ? nullptr : ksc[li],
++                                 rows_mode ? nullptr : vsc[li], dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD), n_chunk,
++                                 pacc, pm, pl, rs);
++                    else
++                        k_attn_part4<256><<<dim3(nc, nt * H), kChunkCells, 0, st>>>(
++                            q, rows_mode ? nullptr : (const int8_t*) kc[li],
++                            rows_mode ? nullptr : (const int8_t*) vc[li],
++                            rows_mode ? nullptr : (const __half*) ksc[li],
++                            rows_mode ? nullptr : (const __half*) vsc[li], dpos, t0, H, HKV, ctx,
++                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
++                    if (HD == 256)
++                        k_attn_merge<256><<<nt * H, 256, 0, st>>>(pacc, pm, pl, gbuf, dpos, t0, H, n_chunk, att, rs);
+                     else
+-                        k_attn_part4<<<dim3(nc, nt * H), kChunkCells, 0, st>>>(q, rows_mode ? nullptr : (const int8_t*) kc[li],
+-                                                                               rows_mode ? nullptr : (const int8_t*) vc[li],
+-                                                                               rows_mode ? nullptr : (const __half*) ksc[li],
+-                                                                               rows_mode ? nullptr : (const __half*) vsc[li],
+-                                                                               dpos, t0, H, HKV, ctx, 1.0f / sqrtf((float) HD),
+-                                                                               n_chunk, pacc, pm, pl, rs);
+-                    k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
++                        k_attn_merge<128><<<nt * H, 128, 0, st>>>(pacc, pm, pl, gbuf, dpos, t0, H, n_chunk, att, rs);
++#undef Q36_PART
+                 }
+             }
++            STG("wo");
+             mm(L.wo, att, y, T);
+         }
+         add_rms_post(L, T);
+@@ -2896,13 +2949,15 @@ struct Engine {
+         const bool one = T == 1;
+         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
+         // router follows; the prompt chunks and the checks keep the separate products
+-        const bool ext = one || (fast_k && std::getenv("STRATA_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
++        const bool ext = !q3m && (one || (fast_k && std::getenv("STRATA_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8));
++        STG("router");
+         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
+         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
+         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
+         // (its prompt pass too: no staging buffers then)
+         const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid);
+         const bool mmq_rows = !hy_rows && T > kGemmT && use_pf;
++        STG("topk");
+         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
+             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
+         const int64_t n_ent = (int64_t) T * Kp;
+@@ -2995,30 +3050,35 @@ struct Engine {
+             }
+             if (lhy(li)) stream_done();
+         } else {
++            STG("grouped");
+             group_entries(L, nullptr, T);
+             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+             K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+                                      std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
+         }
+-        // the shared expert, scaled by sigmoid(w . h)
+-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+-        if (T <= kGemmT) {
+-            if (!shared_gu(L, T)) {
++        // the shared expert, scaled by sigmoid(w . h)   (qwen3moe ships none: the whole block is its gate + products)
++        if (!q3m) {
++            if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
++            if (T <= kGemmT) {
++                if (!shared_gu(L, T)) {
++                    apply(L.sh_gate, xq, sg, T);
++                    apply(L.sh_up, xq, su, T);
++                    K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
++                }
++                mmq(L.sh_down, q8, sy, T);
++            } else {
+                 apply(L.sh_gate, xq, sg, T);
+                 apply(L.sh_up, xq, su, T);
+-                K::native_swiglu_quantize_q8_1(sg, su, q8, FS, T, st);   // SwiGLU and its q8_1 image in one launch
++                k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
++                mm(L.sh_down, shh, sy, T);
+             }
+-            mmq(L.sh_down, q8, sy, T);
+-        } else {
+-            apply(L.sh_gate, xq, sg, T);
+-            apply(L.sh_up, xq, su, T);
+-            k_swiglu<<<grid1((int64_t) T * FS), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FS);
+-            mm(L.sh_down, shh, sy, T);
++            if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
+         }
+-        if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
+         if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+         // the combine, the shared expert's gate, the residual add and the next norm in one launch
+-        moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, wn, hout, ext ? (int) g.n_expert + 1 : 1);
++        STG("moe-out");
++        moe_end(T, prow, q3m ? nullptr : sy, q3m ? nullptr : (ext ? logits_r + g.n_expert : sgate), wn, hout,
++                ext ? (int) g.n_expert + 1 : 1);
+     }
+ 
+     /// The main model over T rows (device `tok`, positions p0 .. p0 + T - 1, also at *pos0): hmain gets every row's
+@@ -5564,7 +5624,10 @@ int strata::qwen35::run(int argc, char** argv) {
+         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
+         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
+         std::mt19937 rng(1234);
+-        for (auto& t : toks) t = (int32_t) (rng() % 200000u);
++        // draw below the model's vocab: an id past the embedding's rows makes the gather read past the table (the
++        // native family's vocab covers 200 000, a smaller model's does not)
++        const uint32_t vocab = m.g.n_vocab > 0 ? (uint32_t) m.g.n_vocab : 200000u;
++        for (auto& t : toks) t = (int32_t) (rng() % std::min(200000u, vocab));
+         for (int rep = 0; rep < 3; ++rep) {
+             E.reset();
+             const Engine::TierSnap tstart = E.tier_snap();   // S7: the tier's counters for this rep alone
+diff --git a/engine/src/qwen35/q36_kernels.cuh b/engine/src/qwen35/q36_kernels.cuh
+index 21617b0..da65bf0 100644
+--- a/engine/src/qwen35/q36_kernels.cuh
++++ b/engine/src/qwen35/q36_kernels.cuh
+@@ -234,11 +234,12 @@ __global__ void __launch_bounds__(1024) k_moe_out_small(float* x, const float* p
+     if (threadIdx.x < K_) pk[threadIdx.x] = parts + (size_t) (prow ? prow[t * K_ + threadIdx.x] : t * K_ + threadIdx.x) * n;
+     __syncthreads();
+     const float* wr = wts + (size_t) t * K_;
+-    const float gs = sigm(sgate[(size_t) t * sg_stride]);
++    // a family without a shared expert (qwen3moe) passes shared = sgate = nullptr: no gate, no term
++    const float gs = shared ? sigm(sgate[(size_t) t * sg_stride]) : 0.f;
+     for (int i = threadIdx.x; i < n; i += 1024) {
+         float acc = wr[0] * pk[0][i];
+         for (int k = 1; k < K_; ++k) acc = fmaf(wr[k], pk[k][i], acc);
+-        acc += gs * shared[(size_t) t * n + i];
++        if (shared) acc += gs * shared[(size_t) t * n + i];
+         const float v = xr[i] + acc;
+         xr[i] = v;
+         vv[i] = v;
