@@ -65,8 +65,8 @@ diverges early or structurally.
 | tg128 @ ctx 4k | **153.8** | 129.1 (tg32) |
 | tg512 @ ctx 4k | 145.8 | — |
 | tg128 @ ctx 32k | 140.1 | — |
-| tg32 @ ctx 128k (int8 KV, experts tiered) | **18.0** | 15 (llama.cpp @131k) |
-| pp131008 @ ctx 128k (int8 KV) | **64.7** (~34 min wall) | — |
+| tg32 @ ctx 128k (int8 KV, experts tiered) | **18.0** (3/3 reps identical) | 15 (llama.cpp @131k) |
+| pp131008 @ ctx 128k (int8 KV) | **65.6** best of 3 (64.7/65.6/65.5; ~33 min wall) | — |
 
 Honest depth note: at 128k the 24 GB card cannot hold 14.3 GiB experts + 6.3 GiB
 int8 KV resident, so 7 experts/layer stream from pinned host RAM each step —
@@ -74,7 +74,9 @@ the ~20× prefill and ~8× decode drop is the generic-GGML depth wall, shared by
 every runner of foreign quants on this card (llama.cpp: 15 tok/s decode at the
 same depth; the collapse shape 47→24→15→11 from 32k→200k was measured on the
 C0 driver too). The port keeps its ~20% decode edge inside the wall. 128k
-figures are rep 0 of 3 (~55 min/rep); a 250k point follows when its run lands.
+figures are best-of-3 (rep spread <2%); the 250k point timed out at the run's
+125-min cap (250k-token warmup prefill alone ~64 min) and will be rerun with a
+longer cap.
 
 Decode **beats** the llama.cpp reference; prompt is slower — qwen3moe prompt
 experts take the native grouped kernels (no IQ4_XS mmq/fused tile), the clear
@@ -91,9 +93,10 @@ debug facility.
 
 ### Not done / out of scope
 
-- Deep-context is measured at 128k (18.0 decode / 64.7 prefill tok/s, int8-KV,
-  expert tiering — the depth wall, quantified above); the 250k point follows
-  when its run completes, and 128k is currently rep 0 of 3.
+- Deep-context is measured at 128k (18.0 decode / 65.6 prefill tok/s best-of-3,
+  int8-KV, expert tiering — the depth wall, quantified above). The 250k point
+  timed out at the 125-min run cap and is scheduled for a rerun with a longer
+  cap.
 - No HTTP-serve capability gating (results are batch CLI + harness runs).
 - No CUDA/NV build tested — the patch touches family logic and one kernel
   template, but only gfx1100 HIP is verified.
