@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the C0 driver on the ROCm box against the fixed -O3 llama.cpp tree.
-# Run VIA ssh from eve: bash build-driver.sh
+# Run on the target ROCm box (or via ssh): bash build-driver.sh
 set -euo pipefail
 L=WORKDIR/llama.cpp
 B=$L/build-hip-o3
