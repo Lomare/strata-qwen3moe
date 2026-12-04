@@ -19,6 +19,7 @@ against the engine tree plus the verification harness that proves what it does.
 | Parity | **PASS** — vs llama.cpp full-vocab logprob oracle: same-context mean KLD ≤ 0.0018, all far under the 0.01 gate ([details](VERDICT.md)) |
 | Decode | **153.8 tok/s** @4k (llama.cpp HIP -O3 reference on the same card: 129.1) |
 | Prefill | 1483 tok/s @pp128 — slower than llama.cpp's 2299; grouped-kernel optimization target, stated honestly |
+| Deep ctx (128k, int8-KV) | decode **18.0 tok/s**, pp131008 **64.7 tok/s** (rep 0/3; ~34 min prefill wall) — vs same-GGUF llama.cpp 15 @131k: the generic-GGML depth wall is shared, the port stays slightly ahead inside it |
 | License | MIT (see LICENSE); Strata itself is MIT by its authors |
 
 ## Why this exists
@@ -99,8 +100,9 @@ numerical, not semantic (VERDICT.md explains how to tell).
 
 - Prefill is slower than llama.cpp for this quant (grouped kernels without
   IQ4_XS mmq tiles) — optimization target, not a regression: decode is ahead.
-- Deep-context TTFT for this family not yet swept (fp32 KV won't fit 128k on
-  24 GB; int8-KV sweep planned).
+- Deep-context measured at 128k (int8-KV): decode 18.0, prefill 64.7 tok/s —
+  the generic-GGML depth wall on 24 GB (same-GGUF llama.cpp: 15 at 131k); a
+  250k point and reps 1-2 follow when their runs land.
 - One GPU architecture (gfx1100/HIP) and one quant (IQ4_XS) verified. The
   family logic is backend-neutral but untested on CUDA here.
 - Verified as batch generation; no serve-path/capability gating done.
